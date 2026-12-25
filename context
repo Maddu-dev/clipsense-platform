@@ -1,0 +1,214 @@
+Project commission: ClipSense AI
+1. Mission
+Build ClipSense AI, a polished, working video-intelligence application deployed on AWS EKS.
+A visitor can open a sample video, read its AI summary, browse generated chapters, search its transcript and click a transcript segment to jump directly to that moment. Authorised users can upload a short video for asynchronous GPU processing.
+This must be a usable product—not a static marketing page, model notebook or infrastructure-only demonstration.
+The primary portfolio story is:
+An asynchronous GPU application on AWS EKS with an inexpensive CPU-only public demo, ephemeral cloud GPU processing, durable jobs, observable infrastructure and zero-downtime user-facing upgrades using only one GPU.
+2. Execution approach
+Build working vertical slices rather than creating every infrastructure file before the application works.
+First inspect the existing workspace and reuse suitable conventions. Do not overwrite unrelated work.
+Start with a locally runnable product containing one complete seeded example. Then add the real GPU pipeline, Kubernetes deployment and upgrade testing.
+Do not stop after producing a plan or documentation. Implement the application, tests and deployment configuration incrementally, with exact run commands and verification evidence.
+3. Required user experience
+Home page
+Clear product value proposition.
+Prominent “Explore samples” action.
+Short explanation of transcription, summarization and search.
+Link to the architecture or processing dashboard.
+No non-functional buttons or placeholder navigation.
+Video library
+Sample videos with thumbnail, title, duration and topics.
+Processing states: queued, transcribing, summarizing, indexing, ready and failed.
+Search by title and topic.
+Samples remain fully usable while the GPU is offline.
+Use self-generated or properly licensed sample media, and record its source or licence.
+Video workspace
+Responsive video player.
+AI-generated summary.
+Chapters with timestamps.
+Timestamped transcript.
+Keyword and semantic transcript search.
+Clicking a result or transcript segment seeks the video.
+Processing metadata, including model and pipeline versions.
+Processing dashboard
+Display:
+Queue depth and active job
+Current processing stage
+Recent job duration and outcome
+Application and worker versions
+GPU availability
+GPU utilization and memory when available
+Clear upgrade and offline status messages
+When live GPU processing is disabled, display “Live GPU processing is currently offline.” Do not allow public users to create jobs that will remain queued indefinitely.
+4. Application services
+Component 	Responsibility 
+React + TypeScript frontend	Library, playback, transcript search, upload and dashboards
+FastAPI backend	Metadata, search, presigned uploads, job creation and status
+PostgreSQL	Durable system of record for media, jobs, attempts and results
+pgvector	Semantic search without a separate vector database
+Redis	Asynchronous job delivery and worker coordination
+AWS S3	Original media, audio and large processing artifacts
+FFmpeg/ffprobe	Media validation and audio extraction
+Faster-Whisper	GPU transcription with timestamps
+Small configurable instruct model	Structured summaries, chapters and topics
+Embedding model	Transcript embeddings; run on CPU initially if practical
+Use MinIO or another S3-compatible service only inside the local Docker Compose environment. The AWS deployment uses S3.
+PostgreSQL is the source of truth. Redis is the delivery mechanism, not the only record that a job exists.
+5. Processing workflow
+FastAPI authorizes an administrative upload.
+It returns a presigned S3 upload URL.
+The client uploads media directly to S3.
+The client confirms the upload.
+FastAPI validates the request, creates a PostgreSQL job and publishes its ID to Redis.
+The GPU worker leases the job and writes heartbeats.
+FFmpeg validates the media and extracts audio.
+Faster-Whisper produces timestamped transcript segments.
+The instruct model produces schema-validated JSON containing a summary, chapters and topics.
+Transcript chunks are embedded and indexed.
+Results, model metadata and checkpoints are saved.
+The job is acknowledged only after results are committed.
+The frontend polls job status and displays the completed workspace.
+Store the application version, worker version, model identifier and pipeline version with every processing result.
+6. Reliability requirements
+Implement:
+Explicit job-state transitions.
+Idempotency keys and duplicate-delivery protection.
+Job leases, attempts and heartbeats.
+Detection and recovery of abandoned jobs.
+Retries with bounded exponential backoff.
+A terminal dead-letter/failed state after repeated failures.
+Checkpoints after audio extraction, transcription, summarization and indexing.
+Graceful worker shutdown that stops claiming new jobs.
+No job acknowledgement before durable result storage.
+Transactional or otherwise consistent metadata updates.
+Reconciliation of jobs stuck in queued or running.
+Useful error messages without exposing credentials or internal paths.
+Retrying a stage must not create duplicate transcript segments, chapters or search records.
+7. Single-GPU upgrade guarantee
+The required guarantee is:
+Browsing, playback and existing search remain available during application upgrades. Submitted jobs are preserved. GPU computation may pause while the sole GPU worker is replaced and must resume automatically afterward.
+For the frontend and API:
+Use rolling updates with maxUnavailable: 0.
+Run multiple API replicas where resources permit.
+Add meaningful readiness probes.
+Implement graceful request draining.
+Use expand-and-contract database migrations.
+Use versioned static frontend assets.
+For the GPU worker:
+Use a controlled single-GPU replacement strategy.
+Do not configure two pods that each exclusively require the same GPU.
+Stop claiming new jobs.
+Checkpoint or safely release current work.
+Replace the worker.
+Report readiness only after initialization and model loading.
+Resume eligible jobs automatically.
+Do not claim uninterrupted GPU inference. Do not claim protection against physical GPU failure, Kubernetes control-plane failure or single-instance database maintenance.
+8. Local development without a GPU
+Provide a Docker Compose environment containing:
+Frontend
+FastAPI
+PostgreSQL with pgvector
+Redis
+S3-compatible object storage
+Seeded media and precomputed processing results
+A mock inference worker implementing the real worker interface
+Local development must not require an AWS GPU.
+Include:
+Unit tests with mocked model responses
+API integration tests
+Job recovery and idempotency tests
+Playwright tests using seeded data
+A very small media fixture for pipeline testing
+A manually triggered cloud GPU integration-test path
+Do not run real GPU tests on every pull request.
+9. AWS EKS deployment
+Use:
+Terraform for AWS infrastructure
+EKS with a CPU node group
+ECR for container images
+S3 for application artifacts
+ALB for FastAPI ingress
+S3 and CloudFront for the static frontend
+Helm for application packaging
+Argo CD for GitOps
+GitHub Actions for tests, builds, scans and publishing
+IAM Roles for Service Accounts or EKS Pod Identity for AWS access
+Configure a separate GPU node group with:
+GPU disabled or scaled to zero by default
+Maximum one GPU node initially
+Appropriate labels, taints and tolerations
+Explicit GPU resource requests
+A configurable instance type selected according to regional availability and model VRAM requirements
+Do not add Karpenter until the fixed node-group version works.
+10. Cost controls
+Implement:
+A Terraform option such as enable_gpu_node, defaulting to false
+Documented demo-up and demo-down procedures
+Resource tags for cost attribution
+AWS Budgets alert instructions
+S3 lifecycle rules for temporary media
+Cleanup of temporary uploads and unused storage
+Instructions for removing the GPU node and other billable infrastructure
+Do not invent cost figures. Record actual observed usage if benchmarks are performed.
+11. Security requirements
+Public read-only access to curated samples
+Authentication for uploads and administrative actions
+Presigned S3 URLs
+File-size, duration and media-type limits
+Actual media validation using ffprobe
+Non-root containers where practical
+Kubernetes secrets management
+Least-privilege AWS permissions
+NetworkPolicies for sensitive internal services
+Dependency and container-image scanning
+No arbitrary URL ingestion
+No unrestricted public upload endpoint
+12. Observability
+Add structured logs containing a correlation ID, media ID, job ID and attempt ID.
+Collect:
+API request rate, latency and errors
+Queue depth and oldest-job age
+Job outcomes and retries
+Duration of each processing stage
+Model-loading time
+Pod restarts and pending GPU pods
+GPU utilization and memory through DCGM where supported
+Minutes of media processed per minute of compute
+Provide Grafana dashboards for application health, job processing and GPU activity.
+13. Testing and acceptance criteria
+The release is acceptable when:
+A new developer can run the seeded application locally using documented commands.
+Video playback, transcript search and click-to-seek work without a GPU.
+A real short video can be processed through the AWS GPU worker.
+Duplicate delivery does not create duplicate results.
+Deleting a worker does not permanently lose the job.
+The frontend and API can be upgraded while continuous read/search traffic remains successful.
+The single-GPU worker upgrade preserves jobs and resumes processing.
+The GPU can be disabled while the public sample experience remains functional.
+Tests, image builds and Helm validation run in CI.
+The README explains setup, architecture, limitations, security, cleanup and the exact upgrade guarantee.
+Automate an upgrade test using k6 or an equivalent tool. Produce a report showing observed request failures, processing pause and job completion—not prewritten success claims.
+14. Delivery sequence
+Milestone 1: Product vertical slice
+Frontend, API, database, object storage, seeded sample, summary, transcript search and click-to-seek.
+Milestone 2: Asynchronous processing
+Redis queue, durable job model, retries, checkpoints, mock worker and processing dashboard.
+Milestone 3: Real GPU worker
+FFmpeg, Faster-Whisper, structured summarization, embeddings and manually triggered AWS GPU testing.
+Milestone 4: AWS and GitOps
+Terraform, EKS, ECR, S3, ALB, Helm, Argo CD and GitHub Actions.
+Milestone 5: Upgrade and failure proof
+Continuous-traffic testing, worker deletion testing, reconciliation, GPU dashboards and upgrade report.
+Milestone 6: Presentation
+Architecture diagrams, screenshots, demo script, benchmark results, limitations and interview notes.
+15. Keep out of the initial release
+On-premise deployment
+Multi-GPU or distributed inference
+Model training or fine-tuning
+Service mesh
+Billing and complex multi-tenancy
+Live-stream processing
+API Gateway, Lambda and Step Functions
+Same-GPU blue/green inference through time-slicing or MIG
+API Gateway and a small event-handling Lambda may be later enhancements. Step Functions is only an alternative orchestrator for a separate AWS-native variant; never operate it alongside a second workflow controller making the same job decisions.
