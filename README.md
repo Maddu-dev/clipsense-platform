@@ -120,3 +120,5 @@ Run the real Whisper path locally (CPU, small model): install `.[gpu]`, set
   schema-invalid model output is rejected and retried.
 - Semantic search quality depends on the configured embedding provider.
 - Deployment/containerization is intentionally out of scope for this repo (see `backup/`).
+
+
