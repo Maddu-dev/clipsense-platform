@@ -19,7 +19,6 @@ backend/            FastAPI app, async worker, Alembic migrations, seed + sample
   tests/            Unit (mocked models), API integration, job recovery/idempotency tests
 frontend/           React 18 + TypeScript + Vite; pages, components, Playwright E2E tests
 context             Original product/commission specification
-backup/             Reference DevOps tooling (Docker/Compose/Helm/Terraform/CI) — not part of the app
 ```
 
 ## Prerequisites (native local run)
@@ -119,4 +118,4 @@ Run the real Whisper path locally (CPU, small model): install `.[gpu]`, set
 - Instruct summarization requires a reachable OpenAI-compatible endpoint in `real` mode;
   schema-invalid model output is rejected and retried.
 - Semantic search quality depends on the configured embedding provider.
-- Deployment/containerization is intentionally out of scope for this repo (see `backup/`).
+- Deployment/containerization is intentionally out of scope for this repo.

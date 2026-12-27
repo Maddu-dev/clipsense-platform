@@ -1,14 +1,15 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -18,7 +19,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -69,7 +70,7 @@ class ProcessingJob(Base):
     media_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("media_assets.id", ondelete="CASCADE"), index=True
     )
-    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
     current_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -94,6 +95,8 @@ class ProcessingJob(Base):
         back_populates="job", order_by="JobAttempt.attempt_number"
     )
     checkpoints: Mapped[list["StageCheckpoint"]] = relationship(back_populates="job")
+
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_processing_jobs_idempotency_key"),)
 
 
 class JobAttempt(Base):

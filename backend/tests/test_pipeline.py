@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
+
 import pytest
+
 from app.embeddings import FastEmbedEmbedder, HashingEmbedder
 from app.schemas import SummaryOutput
 from worker.summarize import InstructSummarizer, MockSummarizer

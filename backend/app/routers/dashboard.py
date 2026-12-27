@@ -1,7 +1,9 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from ..config import get_settings
 from ..db import get_db
 from ..jobs import ACTIVE_STATUSES, queue_metrics
@@ -31,7 +33,7 @@ async def dashboard_status(db: AsyncSession = Depends(get_db)) -> DashboardStatu
             )
         ).scalars().all()
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     workers = []
     for w in (await db.execute(select(WorkerHeartbeat).order_by(WorkerHeartbeat.worker_id))).scalars().all():
         if (now - w.updated_at).total_seconds() > 45:

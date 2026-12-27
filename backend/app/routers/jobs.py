@@ -1,14 +1,16 @@
 import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+
 from ..auth import require_admin
+from ..config import get_settings
 from ..db import get_db
 from ..jobs import transition_job
 from ..models import MediaAsset, ProcessingJob
 from ..queue import JobQueue
-from ..config import get_settings
 from ..schemas import JobDetail, JobSchema
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -50,8 +52,11 @@ async def retry_job(job_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> Pr
         raise HTTPException(status_code=404, detail="Job not found.")
     if job.status not in ("failed", "dead_letter"):
         raise HTTPException(status_code=409, detail="Only failed or dead-lettered jobs can be retried.")
-    job.attempt_count = 0
+    # attempt_count stays monotonic: JobAttempt rows are unique per (job_id,
+    # attempt_number), so resetting it would collide on the next lease. A manual
+    # retry resets the retry budget instead.
     job.failure_count = 0
+    job.error_message = None
     job.next_retry_at = None
     await transition_job(db, job, "queued", media_status="queued")
     await db.commit()

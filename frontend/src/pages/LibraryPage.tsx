@@ -71,8 +71,12 @@ export function LibraryPage() {
           {items.map((item) => (
             <article key={item.id} className="video-card" data-testid={`video-card-${item.id}`}>
               <Link to={`/videos/${item.id}`} className="thumb-wrap" aria-label={`Open ${item.title}`}>
-                {item.thumbnail_uri ? (
-                  <img src={item.thumbnail_uri} alt={`Thumbnail for ${item.title}`} loading="lazy" />
+                {(item.thumbnail_playback_url ?? item.thumbnail_uri) ? (
+                  <img
+                    src={item.thumbnail_playback_url ?? item.thumbnail_uri ?? undefined}
+                    alt={`Thumbnail for ${item.title}`}
+                    loading="lazy"
+                  />
                 ) : (
                   <div className="thumb-placeholder">▶</div>
                 )}

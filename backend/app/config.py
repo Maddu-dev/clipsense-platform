@@ -1,6 +1,18 @@
+import os
+import socket
+import uuid
 from functools import lru_cache
 from urllib.parse import quote_plus
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_worker_id() -> str:
+    """Unique identity per pod: explicit WORKER_ID env (e.g. pod name from the
+    downward API) wins; otherwise derive from hostname plus a random suffix so
+    two replicas on the same node never share an identity."""
+    return os.environ.get("WORKER_ID") or f"worker-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
 
 class Settings(BaseSettings):
@@ -35,7 +47,7 @@ class Settings(BaseSettings):
     live_gpu_enabled: bool = False
 
     worker_mode: str = "mock"
-    worker_id: str = "worker-local-1"
+    worker_id: str = Field(default_factory=_default_worker_id)
     worker_http_port: int = 8001
     worker_version: str = "0.1.0"
     pipeline_version: str = "1.0.0"

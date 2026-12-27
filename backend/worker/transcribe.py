@@ -1,6 +1,7 @@
 import asyncio
 import time
 from pathlib import Path
+
 from pydantic import BaseModel
 
 
@@ -21,6 +22,8 @@ class MockTranscriber:
     """Implements the transcriber interface without GPU for local dev and tests."""
 
     model_name = "mock-whisper-v1"
+    device_requested = "mock-cpu"
+    device_effective = "cpu"
 
     async def transcribe(self, audio_path: Path) -> TranscriptionResult:
         await asyncio.sleep(0.05)
@@ -55,6 +58,8 @@ class FasterWhisperTranscriber:
         self.device = device
         self.compute_type = compute_type
         self.model_name = f"faster-whisper-{model_size}"
+        self.device_requested = device
+        self.device_effective: str | None = None
         self._model = None
 
     def load(self) -> None:
@@ -63,6 +68,7 @@ class FasterWhisperTranscriber:
         self._model = WhisperModel(
             self.model_size, device=self.device, compute_type=self.compute_type
         )
+        self.device_effective = getattr(self._model, "device", None) or self.device
 
     async def transcribe(self, audio_path: Path) -> TranscriptionResult:
         if self._model is None:

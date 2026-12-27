@@ -1,13 +1,27 @@
 import io
 import uuid
+
 import pytest
 from httpx import AsyncClient
+
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import MediaAsset
 from app.queue import JobQueue
 from worker.runner import WorkerRunner
-from worker.pipeline import Pipeline
+
+
+@pytest.mark.asyncio
+async def test_production_startup_rejects_default_admin_token(monkeypatch):
+    from app.main import app, lifespan
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "admin_api_token", "dev-admin-token")
+    with pytest.raises(RuntimeError, match="Refusing to start"):
+        async with lifespan(app):
+            pass  # pragma: no cover - must never be reached
+    monkeypatch.setattr(settings, "environment", "local")
 
 
 @pytest.mark.asyncio
@@ -97,7 +111,9 @@ async def test_upload_rejected_when_gpu_offline(client: AsyncClient, admin_heade
 
 
 @pytest.mark.asyncio
-async def test_upload_validation_limits(client: AsyncClient, admin_headers: dict):
+async def test_upload_validation_limits(
+    client: AsyncClient, admin_headers: dict, redis_queue: JobQueue
+):
     settings = get_settings()
     oversized = {
         "filename": "big.mp4",
@@ -136,18 +152,39 @@ async def test_upload_validation_limits(client: AsyncClient, admin_headers: dict
         headers=admin_headers,
     )
     presign = ok.json()
-    await client.put(
+    unauth = await client.put(
         presign["upload_url"],
         content=b"this is definitely not a real mp4 container",
         headers={"Content-Type": "video/mp4"},
     )
+    assert unauth.status_code == 401
+    await client.put(
+        presign["upload_url"],
+        content=b"this is definitely not a real mp4 container",
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+    # Confirm only checks that the object exists in storage; content validation
+    # happens on the worker after download.
     confirm = await client.post(
         "/api/v1/uploads/confirm",
         json={"media_id": presign["media_id"], "idempotency_key": "fake-bytes-1"},
         headers=admin_headers,
     )
-    assert confirm.status_code == 422
-    assert "valid media container" in confirm.json()["detail"]
+    assert confirm.status_code == 200
+    job_id = confirm.json()["id"]
+
+    # The worker rejects permanently invalid media without consuming retries.
+    runner = WorkerRunner(worker_id="worker-validation")
+    raw = await redis_queue.claim("worker-validation", timeout=1)
+    assert raw is not None
+    await runner.process_one(raw)
+
+    detail = await client.get(f"/api/v1/media/{presign['media_id']}")
+    assert detail.json()["status"] == "failed"
+    job_detail = await client.get(f"/api/v1/jobs/{job_id}")
+    assert job_detail.json()["status"] == "dead_letter"
+    assert "valid media container" in (job_detail.json()["error_message"] or "")
+    assert await redis_queue.depth() == 0
 
 
 @pytest.mark.asyncio
@@ -196,9 +233,16 @@ async def test_full_upload_to_ready_pipeline(
     put = await client.put(
         presign["upload_url"],
         content=sample_video_file.read_bytes(),
-        headers={"Content-Type": "video/mp4"},
+        headers={**admin_headers, "Content-Type": "video/mp4"},
     )
     assert put.status_code == 200
+    # A key without a matching pending upload is rejected
+    stray = await client.put(
+        "/api/v1/uploads/local/uploads/00000000-0000-0000-0000-000000000099/orphan.mp4",
+        content=b"data",
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+    assert stray.status_code == 404
 
     job_res = await client.post(
         "/api/v1/uploads/confirm",
@@ -220,10 +264,9 @@ async def test_full_upload_to_ready_pipeline(
 
     # Duplicate Redis delivery is ignored after lease acquisition
     await redis_queue.enqueue(job_id)
-    runner = WorkerRunner()
-    runner.pipeline = Pipeline(get_settings())
+    runner = WorkerRunner(worker_id="worker-e2e")
     for _ in range(2):
-        raw = await redis_queue.claim(runner.queue.processing_list and "worker-test", timeout=1)
+        raw = await redis_queue.claim("worker-e2e", timeout=1)
         assert raw is not None
         await runner.process_one(raw)
 
@@ -242,3 +285,43 @@ async def test_full_upload_to_ready_pipeline(
     assert jd["attempts"][0]["status"] == "succeeded"
     assert "transcribe" in jd["attempts"][0]["stage_durations_ms"]
     _ = io, SessionLocal, MediaAsset
+
+
+@pytest.mark.asyncio
+async def test_media_delete_removes_storage_artifacts(
+    client: AsyncClient, admin_headers: dict, sample_video_file
+):
+    idem = f"del-{uuid.uuid4()}"
+    presign = (
+        await client.post(
+            "/api/v1/uploads/presign",
+            json={
+                "filename": "sample.mp4",
+                "content_type": "video/mp4",
+                "size_bytes": sample_video_file.stat().st_size,
+                "title": "To delete",
+                "description": "",
+                "idempotency_key": idem,
+            },
+            headers=admin_headers,
+        )
+    ).json()
+    put = await client.put(
+        presign["upload_url"],
+        content=sample_video_file.read_bytes(),
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+    assert put.status_code == 200
+
+    from app.routers.media import storage as media_storage
+
+    key = f"uploads/{presign['media_id']}/original.mp4"
+    assert media_storage.local_path(key).exists()
+
+    unauth = await client.delete(f"/api/v1/media/{presign['media_id']}")
+    assert unauth.status_code == 401
+    res = await client.delete(f"/api/v1/media/{presign['media_id']}", headers=admin_headers)
+    assert res.status_code == 204
+    assert not media_storage.local_path(key).exists()
+    gone = await client.get(f"/api/v1/media/{presign['media_id']}")
+    assert gone.status_code == 404

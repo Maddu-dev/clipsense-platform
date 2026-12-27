@@ -1,6 +1,8 @@
+import itertools
 import uuid
 from datetime import datetime
 from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 JobStatus = Literal[
@@ -39,7 +41,7 @@ class SummaryOutput(BaseModel):
         for ch in value:
             if ch.end_seconds < ch.start_seconds:
                 raise ValueError("chapter end_seconds must be >= start_seconds")
-        for prev, nxt in zip(value, value[1:]):
+        for prev, nxt in itertools.pairwise(value):
             if nxt.start_seconds < prev.start_seconds:
                 raise ValueError("chapters must be ordered by start_seconds")
         return value
@@ -80,6 +82,8 @@ class MediaListItem(BaseModel):
     thumbnail_uri: str | None
     license: str
     created_at: datetime
+    playback_url: str | None = None
+    thumbnail_playback_url: str | None = None
 
 
 class MediaDetail(MediaListItem):

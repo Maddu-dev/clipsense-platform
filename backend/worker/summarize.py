@@ -2,10 +2,13 @@ import asyncio
 import json
 import logging
 import re
-from pydantic import ValidationError
+
 import httpx
+from pydantic import ValidationError
+
 from app.config import get_settings
 from app.schemas import ChapterOutput, SummaryOutput
+
 from .transcribe import TranscriptionResult
 
 logger = logging.getLogger(__name__)
@@ -83,7 +86,7 @@ class InstructSummarizer:
             "You are a video intelligence assistant. Read the timestamped transcript below and "
             "produce a concise summary, 3-6 topic tags, and ordered chapters covering the full "
             "duration using timestamps from the transcript.\n\n"
-            f"TRANSCRIPT:\n" + "\n".join(lines)
+            "TRANSCRIPT:\n" + "\n".join(lines)
         )
 
     @staticmethod

@@ -1,18 +1,24 @@
 import uuid
 from datetime import timedelta
+
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.config import get_settings
 from app.jobs import (
     InvalidTransitionError,
+    LeaseLostError,
     backoff_seconds,
+    complete_attempt,
     ensure_transition,
     fail_attempt,
+    fenced_checkpoint,
+    fenced_complete_attempt,
+    fenced_fail_attempt,
     get_or_create_job,
     reconcile_jobs,
     release_job_lease,
-    save_checkpoint,
     try_lease_job,
 )
 from app.models import (
@@ -61,7 +67,6 @@ async def test_idempotency_key_prevents_duplicate_jobs(clean_db: AsyncSession):
 
 @pytest.mark.asyncio
 async def test_abandoned_job_recovery_and_dead_letter(clean_db: AsyncSession):
-    settings = get_settings()
     media = MediaAsset(title="Recover", media_uri="local://x.mp4", status="queued")
     clean_db.add(media)
     await clean_db.flush()
@@ -155,15 +160,12 @@ async def test_graceful_shutdown_releases_lease_and_resumes_from_checkpoint(
     assert job.failure_count == 0  # graceful release does not consume retry budget
 
     # Replacement worker resumes from checkpoint and completes without duplicating records
-    runner = WorkerRunner()
-    runner.pipeline = Pipeline(settings)
+    runner = WorkerRunner(worker_id="worker-new")
     raw = await redis_queue.claim("worker-new", timeout=1)
     if raw is None:
         await redis_queue.enqueue(job.id)
         raw = await redis_queue.claim("worker-new", timeout=1)
     assert raw is not None
-    # lease worker-new manually via runner's settings
-    settings.worker_id = "worker-new"
     await runner.process_one(raw)
 
     seg_count = await clean_db.scalar(
@@ -239,3 +241,100 @@ async def test_retrying_summarize_stage_does_not_duplicate_segments_or_chapters(
     assert ch_count == 2
     assert sorted(checkpoints) == ["extract", "index", "summarize", "transcribe"]
     _ = JobAttempt, ProcessingJob, uuid
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_after_dead_letter_completes_without_attempt_conflict(
+    clean_db: AsyncSession, client, admin_headers
+):
+    media = MediaAsset(title="RetryMe", media_uri="local://x.mp4")
+    clean_db.add(media)
+    await clean_db.flush()
+    job, _ = await get_or_create_job(clean_db, media.id, "manual-retry-key", max_attempts=2)
+    await clean_db.commit()
+
+    for _ in range(2):
+        leased = await try_lease_job(clean_db, job.id, "worker-a", 60)
+        assert leased is not None
+        failed_job, attempt = leased
+        await fail_attempt(clean_db, failed_job, attempt, "transient boom")
+        await clean_db.refresh(failed_job)
+        if failed_job.status == "queued":
+            failed_job.next_retry_at = None
+            await clean_db.commit()
+    await clean_db.refresh(job)
+    assert job.status == "dead_letter"
+    assert job.attempt_count == 2
+
+    unauth = await client.post(f"/api/v1/jobs/{job.id}/retry")
+    assert unauth.status_code == 401
+    res = await client.post(f"/api/v1/jobs/{job.id}/retry", headers=admin_headers)
+    assert res.status_code == 200
+    await clean_db.refresh(job)
+    assert job.status == "queued"
+    assert job.failure_count == 0
+    assert job.error_message is None
+    assert job.attempt_count == 2  # monotonic: retry resets the budget, not history
+
+    leased = await try_lease_job(clean_db, job.id, "worker-b", 60)
+    assert leased is not None
+    job3, attempt3 = leased
+    assert job3.attempt_count == 3
+    assert attempt3.attempt_number == 3  # no (job_id, attempt_number) unique violation
+    job3.status = "indexing"  # stages ran; completing from the final stage
+    await clean_db.flush()
+    await complete_attempt(clean_db, job3, attempt3, {"extract": 1.0})
+    await clean_db.refresh(job)
+    assert job.status == "ready"
+    await clean_db.refresh(media)
+    assert media.status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_lease_fencing_rejects_writes_from_displaced_worker(clean_db: AsyncSession):
+    media = MediaAsset(title="Fence", media_uri="local://x.mp4")
+    clean_db.add(media)
+    await clean_db.flush()
+    job, _ = await get_or_create_job(clean_db, media.id, "fence-key")
+    await clean_db.commit()
+
+    leased_a = await try_lease_job(clean_db, job.id, "worker-a", 60)
+    assert leased_a is not None
+    job_a, attempt_a = leased_a
+
+    # Worker A stalls past its lease; worker B legitimately takes the job over.
+    job_a.lease_expires_at = utcnow() - timedelta(seconds=1)
+    await clean_db.commit()
+    leased_b = await try_lease_job(clean_db, job.id, "worker-b", 60)
+    assert leased_b is not None
+    job_b, attempt_b = leased_b
+    assert job_b.lease_owner == "worker-b"
+    assert job_b.attempt_count == 2
+
+    # The zombie (worker A, attempt 1) is fenced off every state-changing write.
+    with pytest.raises(LeaseLostError):
+        await fenced_checkpoint(clean_db, job_a, attempt_a, "extract", {})
+    with pytest.raises(LeaseLostError):
+        await fenced_complete_attempt(clean_db, job_a, attempt_a, {"extract": 1.0})
+    with pytest.raises(LeaseLostError):
+        await fenced_fail_attempt(clean_db, job_a, attempt_a, "zombie failure")
+
+    # Worker B's ownership and the attempt history are untouched.
+    attempts = (
+        await clean_db.execute(select(JobAttempt).where(JobAttempt.job_id == job.id))
+    ).scalars().all()
+    assert sorted(a.attempt_number for a in attempts) == [1, 2]
+    assert {a.status for a in attempts} == {"running"}
+    await clean_db.refresh(job_b)
+    assert job_b.status == "leased"
+    assert job_b.lease_owner == "worker-b"
+    assert job_b.attempt_count == 2
+
+    # Worker B can still complete its own attempt normally.
+    job_b.status = "indexing"  # stages ran; completing from the final stage
+    await clean_db.flush()
+    await fenced_complete_attempt(clean_db, job_b, attempt_b, {"extract": 1.0})
+    await clean_db.refresh(job_b)
+    assert job_b.status == "ready"
+    await clean_db.refresh(media)
+    assert media.status == "ready"

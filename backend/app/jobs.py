@@ -1,9 +1,11 @@
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
-from sqlalchemy import and_, case, func, or_, select, update
+from datetime import timedelta
+
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from .config import get_settings
 from .models import (
     JobAttempt,
@@ -33,6 +35,10 @@ class InvalidTransitionError(ValueError):
     pass
 
 
+class LeaseLostError(RuntimeError):
+    """A worker attempted a state-changing write on a job whose lease it no longer holds."""
+
+
 def ensure_transition(current: str, target: str) -> None:
     if target not in VALID_TRANSITIONS.get(current, set()):
         raise InvalidTransitionError(f"Invalid job transition: {current} -> {target}")
@@ -56,19 +62,31 @@ async def get_or_create_job(
     idempotency_key: str,
     max_attempts: int | None = None,
 ) -> tuple[ProcessingJob, bool]:
+    """Atomically create-or-return the job for an idempotency key.
+
+    A single INSERT ... ON CONFLICT makes concurrent confirms with the same key
+    safe: exactly one row is ever created, duplicate requests read it back.
+    """
     settings = get_settings()
-    existing = await db.scalar(
-        select(ProcessingJob).where(ProcessingJob.idempotency_key == idempotency_key)
+    stmt = (
+        pg_insert(ProcessingJob)
+        .values(
+            media_id=media_id,
+            idempotency_key=idempotency_key,
+            status="queued",
+            max_attempts=max_attempts or settings.max_attempts,
+        )
+        .on_conflict_do_nothing(constraint="uq_processing_jobs_idempotency_key")
+        .returning(ProcessingJob)
     )
-    if existing is not None:
-        return existing, False
-    job = ProcessingJob(
-        media_id=media_id,
-        idempotency_key=idempotency_key,
-        status="queued",
-        max_attempts=max_attempts or settings.max_attempts,
-    )
-    db.add(job)
+    job = (await db.execute(stmt)).scalar_one_or_none()
+    if job is None:
+        job = await db.scalar(
+            select(ProcessingJob).where(ProcessingJob.idempotency_key == idempotency_key)
+        )
+        if job is None:  # pragma: no cover - defensive
+            raise RuntimeError("Failed to create or fetch job for idempotency key.")
+        return job, False
     media = await db.get(MediaAsset, media_id)
     if media is not None:
         media.status = "queued"
@@ -289,6 +307,77 @@ async def release_job_lease(db: AsyncSession, job: ProcessingJob, attempt: JobAt
     await db.commit()
 
 
+async def fenced_guard(
+    db: AsyncSession, job_id, worker_id: str, attempt_number: int
+) -> None:
+    """Verify a worker still owns this exact attempt before it commits state.
+
+    Updates 0 rows (raising LeaseLostError) once the lease has been taken over by
+    another worker or the reconciler, so a zombie worker can never commit results
+    for an attempt it no longer owns.
+    """
+    now = utcnow()
+    stmt = (
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.lease_owner == worker_id,
+            ProcessingJob.attempt_count == attempt_number,
+            ProcessingJob.status.in_(ACTIVE_STATUSES),
+        )
+        .values(heartbeat_at=now, updated_at=now)
+    )
+    result = await db.execute(stmt)
+    if (result.rowcount or 0) == 0:
+        raise LeaseLostError(
+            f"Worker {worker_id} no longer holds lease on job {job_id} "
+            f"attempt {attempt_number}; refusing to commit."
+        )
+
+
+async def fenced_checkpoint(
+    db: AsyncSession,
+    job: ProcessingJob,
+    attempt: JobAttempt,
+    stage: str,
+    payload: dict,
+    artifact_uri: str | None = None,
+) -> None:
+    await fenced_guard(db, job.id, attempt.worker_id, attempt.attempt_number)
+    await save_checkpoint(db, job.id, stage, payload, artifact_uri=artifact_uri)
+
+
+async def fenced_complete_attempt(
+    db: AsyncSession,
+    job: ProcessingJob,
+    attempt: JobAttempt,
+    durations_ms: dict[str, float],
+) -> None:
+    await fenced_guard(db, job.id, attempt.worker_id, attempt.attempt_number)
+    await complete_attempt(db, job, attempt, durations_ms)
+
+
+async def fenced_fail_attempt(
+    db: AsyncSession,
+    job: ProcessingJob,
+    attempt: JobAttempt,
+    error: Exception | str,
+    retryable: bool = True,
+    durations_ms: dict[str, float] | None = None,
+) -> str:
+    await fenced_guard(db, job.id, attempt.worker_id, attempt.attempt_number)
+    return await fail_attempt(
+        db, job, attempt, error, retryable=retryable, durations_ms=durations_ms
+    )
+
+
+async def fenced_release_job_lease(
+    db: AsyncSession, job: ProcessingJob, attempt: JobAttempt
+) -> None:
+    await fenced_guard(db, job.id, attempt.worker_id, attempt.attempt_number)
+    await release_job_lease(db, job, attempt)
+
+
 async def reconcile_jobs(db: AsyncSession) -> dict[str, int]:
     """Recover abandoned leases and jobs stuck in queued/running states."""
     now = utcnow()
@@ -342,7 +431,11 @@ async def reconcile_jobs(db: AsyncSession) -> dict[str, int]:
                 media.status = "queued"
             stats["expired_recovered"] += 1
 
-    # Jobs sitting in 'queued' whose next_retry_at has passed and have no active lease
+    # Jobs sitting in 'queued' with no active lease that still need publishing:
+    #  - due retries (next_retry_at has passed): publish on schedule, no cutoff,
+    #    so backoff timing is honored even for recently-failed jobs
+    #  - orphans (next_retry_at NULL, untouched for a while): crash between the
+    #    DB commit and the Redis enqueue; the cutoff avoids racing the enqueue
     stale_cutoff = now - timedelta(seconds=30)
     stale = (
         await db.execute(
@@ -350,10 +443,12 @@ async def reconcile_jobs(db: AsyncSession) -> dict[str, int]:
                 ProcessingJob.status == "queued",
                 ProcessingJob.lease_owner.is_(None),
                 or_(
-                    ProcessingJob.next_retry_at.is_(None),
                     ProcessingJob.next_retry_at <= now,
+                    and_(
+                        ProcessingJob.next_retry_at.is_(None),
+                        ProcessingJob.updated_at < stale_cutoff,
+                    ),
                 ),
-                ProcessingJob.updated_at < stale_cutoff,
             )
         )
     ).scalars().all()

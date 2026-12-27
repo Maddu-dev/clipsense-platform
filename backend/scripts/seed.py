@@ -3,7 +3,9 @@ import asyncio
 import logging
 import uuid
 from pathlib import Path
+
 from sqlalchemy import select
+
 from app.config import get_settings
 from app.db import SessionLocal
 from app.embeddings import get_embedder
@@ -19,11 +21,8 @@ async def seed() -> None:
     settings = get_settings()
     storage = StorageService(settings)
     video_path, thumb_path = await generate_sample(Path(settings.local_storage_dir) / "samples")
-    video_uri = storage.put_bytes("samples/clipsense-intro.mp4", video_path.read_bytes(), "video/mp4")
-    thumb_uri = storage.put_bytes("samples/clipsense-intro.jpg", thumb_path.read_bytes(), "image/jpeg")
-    if settings.storage_backend == "local":
-        video_uri = "samples/clipsense-intro.mp4"
-        thumb_uri = "samples/clipsense-intro.jpg"
+    storage.put_bytes("samples/clipsense-intro.mp4", video_path.read_bytes(), "video/mp4")
+    storage.put_bytes("samples/clipsense-intro.jpg", thumb_path.read_bytes(), "image/jpeg")
 
     embedder = get_embedder()
     texts = [n[2] for n in NARRATION]
@@ -43,8 +42,8 @@ async def seed() -> None:
         media.duration_seconds = 24.0
         media.status = "ready"
         media.is_sample = True
-        media.media_uri = storage.public_url(video_uri) if settings.storage_backend == "s3" else f"/media/{video_uri}"
-        media.thumbnail_uri = storage.public_url(thumb_uri) if settings.storage_backend == "s3" else f"/media/{thumb_uri}"
+        media.media_uri = storage.canonical_uri("samples/clipsense-intro.mp4")
+        media.thumbnail_uri = storage.canonical_uri("samples/clipsense-intro.jpg")
         media.source_uri = "Self-generated with FFmpeg + CMU Flite (scripts/generate_sample.py)"
         media.license = "CC0-1.0 (self-generated; Flite voice under CMU permissive license)"
         media.summary = (

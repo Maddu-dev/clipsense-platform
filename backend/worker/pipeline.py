@@ -3,20 +3,29 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
+
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.config import get_settings
 from app.embeddings import get_embedder
+from app.jobs import fenced_checkpoint, fenced_complete_attempt
 from app.logging import Timer
 from app.metrics import (
     COMPUTE_SECONDS,
     MEDIA_PROCESSED_SECONDS,
     STAGE_DURATION,
 )
-from app.models import Chapter, JobAttempt, MediaAsset, ProcessingJob, StageCheckpoint, TranscriptSegment
+from app.models import (
+    Chapter,
+    JobAttempt,
+    MediaAsset,
+    ProcessingJob,
+    StageCheckpoint,
+    TranscriptSegment,
+)
 from app.storage import StorageService
-from worker.media import extract_audio, probe_media
+from worker.media import MediaDurationError, extract_audio, probe_media
 from worker.summarize import build_summarizer
 from worker.transcribe import FasterWhisperTranscriber, MockTranscriber
 
@@ -59,8 +68,17 @@ class Pipeline:
         if should_stop and should_stop():
             raise ShutdownRequested()
 
+    async def _check_lease(self, lease_check) -> None:
+        if lease_check is not None:
+            await lease_check()
+
     async def run(
-        self, db: AsyncSession, job: ProcessingJob, attempt: JobAttempt, should_stop=None
+        self,
+        db: AsyncSession,
+        job: ProcessingJob,
+        attempt: JobAttempt,
+        should_stop=None,
+        lease_check=None,
     ) -> None:
         settings = self.settings
         durations: dict[str, float] = {}
@@ -82,24 +100,24 @@ class Pipeline:
 
             timer = Timer()
             if not await self._checkpoint_exists(db, job.id, "extract"):
-                self.storage.materialize(media.media_uri, video_path)
+                await asyncio.to_thread(self.storage.materialize, media.media_uri, video_path)
                 info = await probe_media(video_path)
                 if info["duration_seconds"] > settings.max_duration_seconds:
-                    raise ValueError(
+                    raise MediaDurationError(
                         f"Media duration {info['duration_seconds']:.1f}s exceeds limit."
                     )
                 media.duration_seconds = info["duration_seconds"]
                 await extract_audio(video_path, audio_path)
                 artifact = self.storage.put_bytes(
                     f"artifacts/{media.id}/audio.wav",
-                    audio_path.read_bytes(),
+                    await asyncio.to_thread(audio_path.read_bytes),
                     content_type="audio/wav",
                 )
-                from app.jobs import save_checkpoint
-
-                await save_checkpoint(
+                await self._check_lease(lease_check)
+                await fenced_checkpoint(
                     db,
-                    job.id,
+                    job,
+                    attempt,
                     "extract",
                     {"duration_seconds": media.duration_seconds},
                     artifact_uri=artifact,
@@ -113,10 +131,9 @@ class Pipeline:
             timer = Timer()
             if not await self._checkpoint_exists(db, job.id, "transcribe"):
                 if not audio_path.exists():
-                    self.storage.materialize(
-                        f"local://artifacts/{media.id}/audio.wav"
-                        if settings.storage_backend == "local"
-                        else f"s3://{settings.s3_bucket}/artifacts/{media.id}/audio.wav",
+                    await asyncio.to_thread(
+                        self.storage.materialize,
+                        self.storage.canonical_uri(f"artifacts/{media.id}/audio.wav"),
                         audio_path,
                     )
                 transcript = await self.transcriber.transcribe(audio_path)
@@ -125,10 +142,18 @@ class Pipeline:
                     transcript.model_dump_json().encode(),
                     content_type="application/json",
                 )
-                from app.jobs import save_checkpoint
-
-                await save_checkpoint(
-                    db, job.id, "transcribe", transcript.model_dump(), artifact_uri=artifact
+                await self._check_lease(lease_check)
+                await fenced_checkpoint(
+                    db,
+                    job,
+                    attempt,
+                    "transcribe",
+                    {
+                        **transcript.model_dump(),
+                        "device_requested": getattr(self.transcriber, "device_requested", None),
+                        "device_effective": getattr(self.transcriber, "device_effective", None),
+                    },
+                    artifact_uri=artifact,
                 )
                 await db.commit()
             else:
@@ -160,10 +185,9 @@ class Pipeline:
                     summary.model_dump_json().encode(),
                     content_type="application/json",
                 )
-                from app.jobs import save_checkpoint
-
-                await save_checkpoint(
-                    db, job.id, "summarize", summary.model_dump(), artifact_uri=artifact
+                await self._check_lease(lease_check)
+                await fenced_checkpoint(
+                    db, job, attempt, "summarize", summary.model_dump(), artifact_uri=artifact
                 )
                 await db.commit()
             else:
@@ -227,17 +251,15 @@ class Pipeline:
             media.transcribe_model = transcript.model_name
             media.summary_model = self.summarizer.model_name
             media.embedding_model = embedder.model_name
-            from app.jobs import save_checkpoint
-
-            await save_checkpoint(
+            await self._check_lease(lease_check)
+            await fenced_checkpoint(
                 db,
-                job.id,
+                job,
+                attempt,
                 "index",
                 {"segment_count": len(transcript.segments), "chapter_count": len(summary.chapters)},
             )
-            from app.jobs import complete_attempt
-
-            await complete_attempt(db, job, attempt, durations)
+            await fenced_complete_attempt(db, job, attempt, durations)
 
             compute_s = sum(durations.values()) / 1000.0
             COMPUTE_SECONDS.labels(settings.worker_mode).inc(compute_s)

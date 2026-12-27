@@ -16,7 +16,14 @@ ALLOWED_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv", ".mp3", ".wav", ".m4a"}
 
 
 class MediaValidationError(ValueError):
-    pass
+    """Permanent media problem (not a container, no streams, zero duration)."""
+
+
+class MediaDurationError(ValueError):
+    """Media exceeds configured duration or size limits (permanent)."""
+
+
+FFMPEG_TIMEOUT_SECONDS = 120
 
 
 async def probe_media(path: Path) -> dict:
@@ -32,7 +39,11 @@ async def probe_media(path: Path) -> dict:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        proc.kill()
+        raise MediaValidationError("Media inspection timed out.") from exc
     if proc.returncode != 0:
         raise MediaValidationError("Uploaded file is not a valid media container.")
     try:
@@ -79,7 +90,11 @@ async def extract_audio(video_path: Path, audio_path: Path) -> Path:
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await proc.communicate()
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        proc.kill()
+        raise MediaValidationError("Audio extraction timed out.") from exc
     if proc.returncode != 0 or not audio_path.exists():
         raise MediaValidationError(f"Audio extraction failed: {stderr.decode()[-200:]}")
     return audio_path

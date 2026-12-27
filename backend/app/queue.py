@@ -1,4 +1,5 @@
 import uuid
+
 from redis.asyncio import Redis
 
 READY_QUEUE = "clipsense:jobs:ready"

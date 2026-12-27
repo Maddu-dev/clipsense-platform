@@ -37,6 +37,8 @@ export interface MediaListItem {
   thumbnail_uri: string | null;
   license: string;
   created_at: string;
+  playback_url?: string | null;
+  thumbnail_playback_url?: string | null;
 }
 
 export interface MediaDetail extends MediaListItem {

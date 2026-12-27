@@ -10,6 +10,9 @@ export function UploadPage() {
   const [status, setStatus] = useState<DashboardStatus | null>(null);
   const [token, setToken] = useState(getAdminToken());
   const [file, setFile] = useState<File | null>(null);
+  // One idempotency key per selected file: retries of the same upload reuse it,
+  // so a retried submit maps to the same job instead of creating duplicates.
+  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [phase, setPhase] = useState<'idle' | 'presigning' | 'uploading' | 'confirming'>('idle');
@@ -31,7 +34,6 @@ export function UploadPage() {
     if (!token.trim()) return setError('An administrative bearer token is required to upload.');
 
     setAdminToken(token.trim());
-    const idempotencyKey = crypto.randomUUID();
     try {
       setPhase('presigning');
       const presign = await api.presignUpload({
@@ -101,6 +103,7 @@ export function UploadPage() {
             onChange={(e) => {
               const f = e.target.files?.[0] || null;
               setFile(f);
+              setIdempotencyKey(crypto.randomUUID());
               if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''));
             }}
             disabled={busy || offline}

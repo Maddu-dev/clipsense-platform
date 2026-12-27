@@ -13,6 +13,7 @@ export function WorkspacePage() {
   const [currentTime, setCurrentTime] = useState(0);
   const [error, setError] = useState('');
   const playerRef = useRef<VideoPlayerHandle>(null);
+  const latestMediaRef = useRef<MediaDetail | null>(null);
 
   const seekTo = useCallback((seconds: number) => {
     playerRef.current?.seekTo(seconds);
@@ -27,6 +28,7 @@ export function WorkspacePage() {
         .getMedia(id)
         .then((m) => {
           if (cancelled) return;
+          latestMediaRef.current = m;
           setMedia(m);
           setError('');
         })
@@ -36,13 +38,18 @@ export function WorkspacePage() {
 
     load();
     const interval = setInterval(() => {
-      if (media && media.status !== 'ready' && media.status !== 'failed') load();
+      const status = latestMediaRef.current?.status;
+      if (status && ['ready', 'failed'].includes(status)) {
+        clearInterval(interval);
+        return;
+      }
+      load();
     }, 3000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [id, media?.status]);
+  }, [id]);
 
   if (error) {
     return (
@@ -87,8 +94,8 @@ export function WorkspacePage() {
         <div className="stack">
           <VideoPlayer
             ref={playerRef}
-            src={media.media_uri}
-            poster={media.thumbnail_uri}
+            src={media.playback_url ?? media.media_uri}
+            poster={media.thumbnail_playback_url ?? media.thumbnail_uri}
             onTimeUpdate={setCurrentTime}
           />
           <section className="card">

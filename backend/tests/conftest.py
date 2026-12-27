@@ -1,8 +1,8 @@
-import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -17,15 +17,15 @@ os.environ["WORKER_MODE"] = "mock"
 os.environ["LOCAL_STORAGE_DIR"] = "/tmp/clipsense-test-storage"
 os.environ["LIVE_GPU_ENABLED"] = "true"
 
-from app.config import get_settings  # noqa: E402
+from app.config import get_settings
 
 get_settings.cache_clear()
 
-from app.db import get_db  # noqa: E402
-from app.main import app  # noqa: E402
-from app.models import Base  # noqa: E402
-from app.queue import JobQueue  # noqa: E402
-from scripts.seed import SAMPLE_MEDIA_ID  # noqa: E402
+from app.db import get_db
+from app.main import app
+from app.models import Base
+from app.queue import JobQueue
+from scripts.seed import SAMPLE_MEDIA_ID
 
 TEST_DB_URL = os.environ["DATABASE_URL"]
 
@@ -108,14 +108,14 @@ async def seeded_sample(clean_db: AsyncSession) -> uuid.UUID:
         embedding_model="hashing-v1",
     )
     clean_db.add(media)
-    for idx, ((start, end, text, _, _), vec) in enumerate(zip(NARRATION, vectors)):
+    for idx, ((start, end, seg_text, _, _), vec) in enumerate(zip(NARRATION, vectors)):
         clean_db.add(
             TranscriptSegment(
                 media_id=SAMPLE_MEDIA_ID,
                 segment_index=idx,
                 start_seconds=start,
                 end_seconds=end,
-                text=text,
+                text=seg_text,
                 embedding=vec,
             )
         )

@@ -2,17 +2,19 @@ import asyncio
 import logging
 import signal
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+
 from app.config import get_settings
 from app.db import SessionLocal
 from app.jobs import (
-    fail_attempt,
+    LeaseLostError,
+    fenced_fail_attempt,
+    fenced_release_job_lease,
     heartbeat,
     reconcile_jobs,
-    release_job_lease,
     try_lease_job,
 )
 from app.logging import (
@@ -34,6 +36,7 @@ from app.metrics import (
 )
 from app.models import ProcessingJob, WorkerHeartbeat
 from app.queue import JobQueue
+from worker.media import MediaDurationError, MediaValidationError
 from worker.pipeline import Pipeline, ShutdownRequested
 
 logger = logging.getLogger(__name__)
@@ -81,7 +84,7 @@ def detect_gpu() -> dict:
             "gpu_memory_used_mb": round(mem.used / (1024 * 1024), 1),
             "gpu_memory_total_mb": round(mem.total / (1024 * 1024), 1),
         }
-    except Exception:
+    except Exception:  # noqa: BLE001 - NVML probing must never crash worker startup
         return {
             "gpu_available": False,
             "gpu_name": None,
@@ -92,14 +95,16 @@ def detect_gpu() -> dict:
 
 
 class WorkerRunner:
-    def __init__(self) -> None:
+    def __init__(self, worker_id: str | None = None) -> None:
+        self.worker_id = worker_id or settings.worker_id
         self.queue = JobQueue.from_url(settings.resolved_redis_url)
         self.pipeline = Pipeline(settings)
         self.stop_event = asyncio.Event()
+        self.lease_lost_event = asyncio.Event()
 
     def request_shutdown(self) -> None:
         if not worker_state["draining"]:
-            logger.info("Worker %s received shutdown signal; draining active work", settings.worker_id)
+            logger.info("Worker %s received shutdown signal; draining active work", self.worker_id)
         worker_state["draining"] = True
         WORKER_DRAINING.set(1)
 
@@ -107,9 +112,10 @@ class WorkerRunner:
         while not self.stop_event.is_set():
             await asyncio.sleep(settings.heartbeat_seconds)
             async with SessionLocal() as db:
-                ok = await heartbeat(db, job_id, settings.worker_id, settings.lease_seconds)
+                ok = await heartbeat(db, job_id, self.worker_id, settings.lease_seconds)
                 if not ok:
-                    logger.warning("Lost lease on job %s", job_id)
+                    logger.warning("Lost lease on job %s; pipeline will abort at the next safe boundary", job_id)
+                    self.lease_lost_event.set()
                     return
 
     async def reconcile_loop(self) -> None:
@@ -136,7 +142,7 @@ class WorkerRunner:
                 logger.exception("Reconciliation cycle failed")
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=10.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     async def report_status_loop(self) -> None:
@@ -150,10 +156,10 @@ class WorkerRunner:
                 GPU_MEMORY_USED_MB.set(gpu["gpu_memory_used_mb"])
             try:
                 async with SessionLocal() as db:
-                    row = await db.get(WorkerHeartbeat, settings.worker_id)
+                    row = await db.get(WorkerHeartbeat, self.worker_id)
                     if row is None:
                         row = WorkerHeartbeat(
-                            worker_id=settings.worker_id,
+                            worker_id=self.worker_id,
                             worker_version=settings.worker_version,
                             mode=settings.worker_mode,
                         )
@@ -169,7 +175,7 @@ class WorkerRunner:
                     row.current_stage = worker_state["current_stage"]
                     row.draining = worker_state["draining"]
                     row.model_load_ms = worker_state["model_load_ms"]
-                    row.updated_at = datetime.now(timezone.utc)
+                    row.updated_at = datetime.now(UTC)
                     await db.commit()
             except asyncio.CancelledError:
                 raise
@@ -177,15 +183,15 @@ class WorkerRunner:
                 logger.exception("Failed to report worker status")
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     async def process_one(self, raw_job_id: str) -> None:
         job_id = uuid.UUID(raw_job_id)
         async with SessionLocal() as db:
-            leased = await try_lease_job(db, job_id, settings.worker_id, settings.lease_seconds)
+            leased = await try_lease_job(db, job_id, self.worker_id, settings.lease_seconds)
             if leased is None:
-                await self.queue.ack(settings.worker_id, job_id)
+                await self.queue.ack(self.worker_id, job_id)
                 logger.info("Ignored duplicate or ineligible delivery for job %s", job_id)
                 return
             job, attempt = leased
@@ -195,35 +201,84 @@ class WorkerRunner:
             worker_state["active_job_id"] = job.id
             ACTIVE_JOBS.inc()
 
+        self.lease_lost_event.clear()
         hb_task = asyncio.create_task(self.heartbeat_loop(job.id, attempt.id))
         outcome = "succeeded"
         try:
             async with SessionLocal() as db:
                 db_job = await db.get(ProcessingJob, job.id)
                 db_attempt = await db.get(type(attempt), attempt.id)
-                await self.pipeline.run(db, db_job, db_attempt, should_stop=lambda: worker_state["draining"])
-            await self.queue.ack(settings.worker_id, job.id)
+
+                async def _lease_check() -> None:
+                    if self.lease_lost_event.is_set():
+                        raise LeaseLostError(
+                            f"Lease on job {job.id} lost; aborting at safe boundary"
+                        )
+                    from app.jobs import fenced_guard
+
+                    await fenced_guard(db, job.id, self.worker_id, attempt.attempt_number)
+
+                await self.pipeline.run(
+                    db,
+                    db_job,
+                    db_attempt,
+                    should_stop=lambda: worker_state["draining"],
+                    lease_check=_lease_check,
+                )
+            await self.queue.ack(self.worker_id, job.id)
             logger.info("Completed and acknowledged job %s", job.id)
         except ShutdownRequested:
-            outcome = "released"
+            try:
+                async with SessionLocal() as db:
+                    db_job = await db.get(ProcessingJob, job.id)
+                    db_attempt = await db.get(type(attempt), attempt.id)
+                    await fenced_release_job_lease(db, db_job, db_attempt)
+            except LeaseLostError as exc:
+                outcome = "lost_lease"
+                await self.queue.ack(self.worker_id, job.id)
+                logger.warning(
+                    "Shutdown release raced with lease takeover on job %s: %s", job.id, exc
+                )
+            else:
+                outcome = "released"
+                await self.queue.requeue(self.worker_id, job.id)
+                logger.info("Released job %s at stage boundary for graceful replacement", job.id)
+        except LeaseLostError as exc:
+            # Another worker (or the reconciler) owns this job now. Ack so we stop
+            # receiving deliveries, but do not touch the job row or requeue: any
+            # write we attempted was fenced off by fenced_guard/fenced_*.
+            outcome = "lost_lease"
+            await self.queue.ack(self.worker_id, job.id)
+            logger.warning("Aborted job %s: %s", job.id, exc)
+        except (MediaValidationError, MediaDurationError) as exc:
+            outcome = "dead_letter"
+            logger.warning("Job %s failed permanent media validation: %s", job.id, exc)
             async with SessionLocal() as db:
                 db_job = await db.get(ProcessingJob, job.id)
                 db_attempt = await db.get(type(attempt), attempt.id)
-                await release_job_lease(db, db_job, db_attempt)
-            await self.queue.requeue(settings.worker_id, job.id)
-            logger.info("Released job %s at stage boundary for graceful replacement", job.id)
+                await fenced_fail_attempt(db, db_job, db_attempt, exc, retryable=False)
+            await self.queue.ack(self.worker_id, job.id)
         except Exception as exc:
             logger.exception("Job %s failed during processing", job.id)
             async with SessionLocal() as db:
                 db_job = await db.get(ProcessingJob, job.id)
                 db_attempt = await db.get(type(attempt), attempt.id)
-                result = await fail_attempt(db, db_job, db_attempt, exc)
-                outcome = result
-                if result == "retry":
-                    await asyncio.sleep(0.1)
-                    await self.queue.requeue(settings.worker_id, job.id)
+                try:
+                    result = await fenced_fail_attempt(db, db_job, db_attempt, exc)
+                except LeaseLostError:
+                    # Lease taken over between the failure and the bookkeeping write.
+                    result = "lost_lease"
+                    await self.queue.ack(self.worker_id, job.id)
                 else:
-                    await self.queue.ack(settings.worker_id, job.id)
+                    if result == "retry":
+                        retry_at = db_job.next_retry_at
+                        if retry_at is None or retry_at <= datetime.now(UTC):
+                            await self.queue.requeue(self.worker_id, job.id)
+                        # Future-dated retries stay out of Redis; the reconciler
+                        # publishes them once next_retry_at comes due.
+                    else:
+                        await self.queue.ack(self.worker_id, job.id)
+            outcome = result
         finally:
             hb_task.cancel()
             await asyncio.gather(hb_task, return_exceptions=True)
@@ -235,12 +290,33 @@ class WorkerRunner:
             media_id_var.set(None)
             attempt_id_var.set(None)
 
+    def _verify_compute_available(self) -> None:
+        """Fail startup loudly when real mode requests CUDA but no GPU is visible."""
+        if settings.worker_mode != "real" or settings.whisper_device.lower() != "cuda":
+            return
+        try:
+            import ctranslate2  # type: ignore
+
+            cuda_devices = ctranslate2.get_cuda_device_count()
+        except Exception as exc:
+            raise RuntimeError(
+                "WHISPER_DEVICE=cuda but CUDA availability could not be verified: "
+                f"ctranslate2 is not importable or broken ({exc}). Install a CUDA build "
+                "of ctranslate2/faster-whisper or set WHISPER_DEVICE=cpu."
+            ) from exc
+        if cuda_devices == 0:
+            raise RuntimeError(
+                "WHISPER_DEVICE=cuda but ctranslate2 sees 0 CUDA devices. Expose a GPU "
+                "to this pod (NVIDIA container runtime) or set WHISPER_DEVICE=cpu."
+            )
+
     async def run(self) -> None:
+        self._verify_compute_available()
         load_ms = await self.pipeline.warmup()
         worker_state["model_load_ms"] = load_ms
         MODEL_LOAD_TIME.set(load_ms / 1000.0)
         worker_state["ready"] = True
-        logger.info("Worker %s ready (mode=%s) in %.1f ms", settings.worker_id, settings.worker_mode, load_ms)
+        logger.info("Worker %s ready (mode=%s) in %.1f ms", self.worker_id, settings.worker_mode, load_ms)
 
         tasks = [
             asyncio.create_task(self.reconcile_loop()),
@@ -255,7 +331,7 @@ class WorkerRunner:
             self.stop_event.set()
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.queue.close()
-            logger.info("Worker %s stopped cleanly", settings.worker_id)
+            logger.info("Worker %s stopped cleanly", self.worker_id)
 
 
 def create_worker_app(runner: WorkerRunner) -> FastAPI:

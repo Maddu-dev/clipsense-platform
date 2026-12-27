@@ -1,15 +1,15 @@
 import asyncio
-import contextlib
 import logging
-import time
 import uuid
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
+
 from . import __version__
 from .config import get_settings
 from .db import SessionLocal, engine
@@ -31,11 +31,23 @@ storage = StorageService(settings)
 state = {"draining": False}
 
 
+DEV_ONLY_ENVIRONMENTS = {"local", "dev", "test", "development"}
+DEFAULT_DEV_TOKEN = "dev-admin-token"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if (
+        settings.environment not in DEV_ONLY_ENVIRONMENTS
+        and settings.admin_api_token == DEFAULT_DEV_TOKEN
+    ):
+        raise RuntimeError(
+            "Refusing to start: ADMIN_API_TOKEN is the default development token in a "
+            f"non-development environment ({settings.environment!r}). Set a strong token."
+        )
     async with engine.begin() as conn:
         await conn.execute(text("SELECT 1"))
-    logger.info("ClipSense API %s started", __version__)
+    logger.info("ClipSense API %s started (env=%s)", __version__, settings.environment)
     yield
     state["draining"] = True
     logger.info("ClipSense API draining requests")
@@ -119,12 +131,6 @@ async def readyz() -> JSONResponse:
 @app.get("/metrics", include_in_schema=False)
 async def metrics() -> Response:
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
-
-
-@app.post("/api/v1/admin/drain", include_in_schema=False)
-async def drain() -> dict:
-    state["draining"] = True
-    return {"draining": True}
 
 
 @app.get("/api/v1/version", tags=["meta"])

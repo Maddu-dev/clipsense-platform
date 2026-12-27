@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import threading
+
 from .config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def get_embedder():
                 if settings.embedding_provider == "fastembed":
                     try:
                         _embedder = FastEmbedEmbedder(settings.embedding_model)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - any init failure (missing model, download error) falls back
                         logger.warning("FastEmbed unavailable (%s); falling back to hashing embedder", exc)
                         _embedder = HashingEmbedder()
                 else:

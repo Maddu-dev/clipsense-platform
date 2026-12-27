@@ -1,6 +1,8 @@
 import uuid
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from .embeddings import get_embedder
 from .models import TranscriptSegment
 from .schemas import SearchResult
