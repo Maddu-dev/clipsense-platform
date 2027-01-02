@@ -109,14 +109,32 @@ class WorkerRunner:
         WORKER_DRAINING.set(1)
 
     async def heartbeat_loop(self, job_id: uuid.UUID, attempt_id: uuid.UUID) -> None:
+        consecutive_failures = 0
         while not self.stop_event.is_set():
             await asyncio.sleep(settings.heartbeat_seconds)
-            async with SessionLocal() as db:
-                ok = await heartbeat(db, job_id, self.worker_id, settings.lease_seconds)
-                if not ok:
-                    logger.warning("Lost lease on job %s; pipeline will abort at the next safe boundary", job_id)
+            try:
+                async with SessionLocal() as db:
+                    ok = await heartbeat(db, job_id, self.worker_id, settings.lease_seconds)
+            except Exception as exc:  # noqa: BLE001 - a heartbeat must never kill the worker
+                consecutive_failures += 1
+                logger.warning(
+                    "Heartbeat failure %d for job %s: %s",
+                    consecutive_failures,
+                    job_id,
+                    exc,
+                )
+                if consecutive_failures >= 2:
+                    # Two missed beats: our lease is at risk and every fenced write
+                    # will fail anyway — stop the pipeline at the next boundary.
+                    logger.warning("Declaring lease lost on job %s after repeated heartbeat failures", job_id)
                     self.lease_lost_event.set()
                     return
+                continue
+            consecutive_failures = 0
+            if not ok:
+                logger.warning("Lost lease on job %s; pipeline will abort at the next safe boundary", job_id)
+                self.lease_lost_event.set()
+                return
 
     async def reconcile_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -274,8 +292,11 @@ class WorkerRunner:
                         retry_at = db_job.next_retry_at
                         if retry_at is None or retry_at <= datetime.now(UTC):
                             await self.queue.requeue(self.worker_id, job.id)
-                        # Future-dated retries stay out of Redis; the reconciler
-                        # publishes them once next_retry_at comes due.
+                        else:
+                            # Future-dated retry: ack so the delivery leaves our
+                            # processing list; the reconciler republishes the job
+                            # once next_retry_at comes due.
+                            await self.queue.ack(self.worker_id, job.id)
                     else:
                         await self.queue.ack(self.worker_id, job.id)
             outcome = result

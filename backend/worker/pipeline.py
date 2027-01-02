@@ -95,6 +95,7 @@ class Pipeline:
             job.status = "transcribing"
             job.current_stage = "transcribing"
             media.status = "transcribing"
+            await self._check_lease(lease_check)
             await db.commit()
             await self._check_shutdown(should_stop)
 
@@ -137,7 +138,8 @@ class Pipeline:
                         audio_path,
                     )
                 transcript = await self.transcriber.transcribe(audio_path)
-                artifact = self.storage.put_bytes(
+                artifact = await asyncio.to_thread(
+                    self.storage.put_bytes,
                     f"artifacts/{media.id}/transcript.json",
                     transcript.model_dump_json().encode(),
                     content_type="application/json",
@@ -174,13 +176,15 @@ class Pipeline:
             job.status = "summarizing"
             job.current_stage = "summarizing"
             media.status = "summarizing"
+            await self._check_lease(lease_check)
             await db.commit()
             await self._check_shutdown(should_stop)
 
             timer = Timer()
             if not await self._checkpoint_exists(db, job.id, "summarize"):
                 summary = await self.summarizer.summarize(transcript)
-                artifact = self.storage.put_bytes(
+                artifact = await asyncio.to_thread(
+                    self.storage.put_bytes,
                     f"artifacts/{media.id}/summary.json",
                     summary.model_dump_json().encode(),
                     content_type="application/json",
@@ -208,6 +212,7 @@ class Pipeline:
             job.status = "indexing"
             job.current_stage = "indexing"
             media.status = "indexing"
+            await self._check_lease(lease_check)
             await db.commit()
             await self._check_shutdown(should_stop)
 

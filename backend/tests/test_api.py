@@ -325,3 +325,183 @@ async def test_media_delete_removes_storage_artifacts(
     assert not media_storage.local_path(key).exists()
     gone = await client.get(f"/api/v1/media/{presign['media_id']}")
     assert gone.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_upload_workflow_retryable_after_lost_responses(
+    client: AsyncClient, admin_headers: dict, sample_video_file, redis_queue: JobQueue
+):
+    """Presign response lost -> same key returns same media; confirm response lost
+    -> same key returns same job without duplicating queue entries."""
+    idem = f"retry-{uuid.uuid4()}"
+    payload = {
+        "filename": "retry.mp4",
+        "content_type": "video/mp4",
+        "size_bytes": sample_video_file.stat().st_size,
+        "title": "Retryable upload",
+        "description": "",
+        "idempotency_key": idem,
+    }
+    first = (
+        await client.post("/api/v1/uploads/presign", json=payload, headers=admin_headers)
+    ).json()
+    # Lost response: client re-submits the identical presign request.
+    second = (
+        await client.post("/api/v1/uploads/presign", json=payload, headers=admin_headers)
+    ).json()
+    assert second["media_id"] == first["media_id"]
+
+    put = await client.put(
+        second["upload_url"],
+        content=sample_video_file.read_bytes(),
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+    assert put.status_code == 200
+
+    confirm = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": first["media_id"], "idempotency_key": idem},
+        headers=admin_headers,
+    )
+    assert confirm.status_code == 200
+    job_id = confirm.json()["id"]
+
+    # Lost confirm response: retrying returns the same job, no duplicate enqueue.
+    retry = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": first["media_id"], "idempotency_key": idem},
+        headers=admin_headers,
+    )
+    assert retry.status_code == 200
+    assert retry.json()["id"] == job_id
+    assert await redis_queue.depth() == 1
+
+    # A presign for an already-confirmed key is still rejected.
+    late = await client.post("/api/v1/uploads/presign", json=payload, headers=admin_headers)
+    assert late.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_same_idempotency_key_cannot_cross_media(
+    client: AsyncClient, admin_headers: dict, sample_video_file
+):
+    """A key bound to media A must not confirm media B (and vice versa)."""
+    idem_a = f"cross-{uuid.uuid4()}"
+    presign_a = (
+        await client.post(
+            "/api/v1/uploads/presign",
+            json={
+                "filename": "a.mp4",
+                "content_type": "video/mp4",
+                "size_bytes": sample_video_file.stat().st_size,
+                "title": "Media A",
+                "description": "",
+                "idempotency_key": idem_a,
+            },
+            headers=admin_headers,
+        )
+    ).json()
+    await client.put(
+        presign_a["upload_url"],
+        content=sample_video_file.read_bytes(),
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+    ok = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": presign_a["media_id"], "idempotency_key": idem_a},
+        headers=admin_headers,
+    )
+    assert ok.status_code == 200
+
+    idem_b = f"cross-{uuid.uuid4()}"
+    presign_b = (
+        await client.post(
+            "/api/v1/uploads/presign",
+            json={
+                "filename": "b.mp4",
+                "content_type": "video/mp4",
+                "size_bytes": sample_video_file.stat().st_size,
+                "title": "Media B",
+                "description": "",
+                "idempotency_key": idem_b,
+            },
+            headers=admin_headers,
+        )
+    ).json()
+    await client.put(
+        presign_b["upload_url"],
+        content=sample_video_file.read_bytes(),
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+
+    # B's file confirmed under A's key -> 409; A's media under B's key -> 409.
+    cross_ab = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": presign_b["media_id"], "idempotency_key": idem_a},
+        headers=admin_headers,
+    )
+    assert cross_ab.status_code == 409
+    cross_ba = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": presign_a["media_id"], "idempotency_key": idem_b},
+        headers=admin_headers,
+    )
+    assert cross_ba.status_code == 409
+
+    # Each media confirms cleanly under its own key.
+    confirm_b = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": presign_b["media_id"], "idempotency_key": idem_b},
+        headers=admin_headers,
+    )
+    assert confirm_b.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_confirm_rejects_oversized_stored_object(
+    client: AsyncClient, admin_headers: dict, sample_video_file, monkeypatch
+):
+    """Direct-to-S3 uploads bypass the streaming size cap, so confirm enforces the
+    configured maximum against the stored object's size and fails the upload."""
+    from app.routers import uploads as uploads_router
+
+    idem = f"big-{uuid.uuid4()}"
+    presign = (
+        await client.post(
+            "/api/v1/uploads/presign",
+            json={
+                "filename": "big.mp4",
+                "content_type": "video/mp4",
+                "size_bytes": sample_video_file.stat().st_size,
+                "title": "Oversized",
+                "description": "",
+                "idempotency_key": idem,
+            },
+            headers=admin_headers,
+        )
+    ).json()
+    await client.put(
+        presign["upload_url"],
+        content=sample_video_file.read_bytes(),
+        headers={**admin_headers, "Content-Type": "video/mp4"},
+    )
+
+    settings = get_settings()
+
+    class _OversizedStorage:
+        def head_object(self, key):
+            return {"ContentLength": settings.max_upload_bytes + 1, "ContentType": "video/mp4"}
+
+        def delete_prefix(self, prefix):
+            return 1
+
+    monkeypatch.setattr(uploads_router, "storage", _OversizedStorage())
+
+    confirm = await client.post(
+        "/api/v1/uploads/confirm",
+        json={"media_id": presign["media_id"], "idempotency_key": idem},
+        headers=admin_headers,
+    )
+    assert confirm.status_code == 413
+    detail = await client.get(f"/api/v1/media/{presign['media_id']}")
+    assert detail.json()["status"] == "failed"

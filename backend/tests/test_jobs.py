@@ -16,7 +16,9 @@ from app.jobs import (
     fenced_checkpoint,
     fenced_complete_attempt,
     fenced_fail_attempt,
+    fenced_guard,
     get_or_create_job,
+    heartbeat,
     reconcile_jobs,
     release_job_lease,
     try_lease_job,
@@ -338,3 +340,131 @@ async def test_lease_fencing_rejects_writes_from_displaced_worker(clean_db: Asyn
     assert job_b.status == "ready"
     await clean_db.refresh(media)
     assert media.status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_zombie_worker_cannot_flip_media_status(clean_db: AsyncSession):
+    """A worker that lost its lease cannot commit media stage transitions."""
+    media = MediaAsset(title="FenceMedia", media_uri="local://x.mp4", status="queued")
+    clean_db.add(media)
+    await clean_db.flush()
+    job, _ = await get_or_create_job(clean_db, media.id, "fence-media-key")
+    await clean_db.commit()
+
+    leased_a = await try_lease_job(clean_db, job.id, "worker-a", 60)
+    assert leased_a is not None
+    job_a, attempt_a = leased_a
+    job_a.lease_expires_at = utcnow() - timedelta(seconds=1)
+    await clean_db.commit()
+
+    leased_b = await try_lease_job(clean_db, job.id, "worker-b", 60)
+    assert leased_b is not None
+    _, attempt_b = leased_b
+    await clean_db.refresh(media)
+    assert media.status == "transcribing"  # worker B's lease already flipped it
+
+    pipeline = Pipeline(get_settings())
+
+    async def stale_lease_check() -> None:
+        await fenced_guard(clean_db, job.id, "worker-a", attempt_a.attempt_number)
+
+    # The pipeline runs this guard before committing any job/media stage change:
+    # worker A is fenced off and the media row keeps worker B's state.
+    with pytest.raises(LeaseLostError):
+        await pipeline._check_lease(stale_lease_check)
+    await clean_db.refresh(media)
+    assert media.status == "transcribing"
+
+    async def live_lease_check() -> None:
+        await fenced_guard(clean_db, job.id, "worker-b", attempt_b.attempt_number)
+
+    await pipeline._check_lease(live_lease_check)  # current lease holder passes
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_never_extends_expired_lease(clean_db: AsyncSession):
+    media = MediaAsset(title="Strict", media_uri="local://x.mp4")
+    clean_db.add(media)
+    await clean_db.flush()
+    job, _ = await get_or_create_job(clean_db, media.id, "strict-expiry-key")
+    await clean_db.commit()
+    leased = await try_lease_job(clean_db, job.id, "worker-a", 60)
+    assert leased is not None
+    job, _ = leased
+
+    expired_at = utcnow() - timedelta(seconds=1)
+    job.lease_expires_at = expired_at
+    await clean_db.commit()
+
+    ok = await heartbeat(clean_db, job.id, "worker-a", 60)
+    assert ok is False
+    await clean_db.refresh(job)
+    assert job.lease_expires_at <= expired_at  # not resurrected
+    assert job.lease_owner == "worker-a"  # takeover still needs the reconciler/rival path
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_loop_survives_database_failures(clean_db: AsyncSession, monkeypatch):
+    """Heartbeat exceptions must not kill the loop or the worker; after repeated
+    failures the pipeline is signalled to stop at the next safe boundary."""
+    import asyncio
+
+    import worker.runner as runner_module
+
+    async def failing_heartbeat(*args, **kwargs):
+        raise RuntimeError("database unreachable")
+
+    monkeypatch.setattr(runner_module, "heartbeat", failing_heartbeat)
+    monkeypatch.setattr(get_settings(), "heartbeat_seconds", 0.05)
+
+    runner = WorkerRunner(worker_id="worker-hb")
+    task = asyncio.create_task(runner.heartbeat_loop(uuid.uuid4(), uuid.uuid4()))
+    await asyncio.wait_for(runner.lease_lost_event.wait(), timeout=5)
+    await asyncio.wait_for(task, timeout=5)
+    assert task.exception() is None  # the loop exited cleanly, it did not crash
+
+
+@pytest.mark.asyncio
+async def test_future_dated_retry_is_acked_and_republished_when_due(
+    clean_db: AsyncSession, redis_queue: JobQueue, monkeypatch
+):
+    """A future-dated retry is acked out of the worker's processing list, and the
+    reconciler republishes the job once next_retry_at comes due."""
+    media = MediaAsset(title="FutureRetry", media_uri="local://x.mp4", status="queued")
+    clean_db.add(media)
+    await clean_db.flush()
+    job, _ = await get_or_create_job(clean_db, media.id, "future-retry-key")
+    await clean_db.commit()
+    await redis_queue.enqueue(job.id)
+
+    runner = WorkerRunner(worker_id="worker-retry")
+
+    async def failing_run(*args, **kwargs):
+        raise RuntimeError("transient compute error")
+
+    monkeypatch.setattr(runner.pipeline, "run", failing_run)
+
+    raw = await redis_queue.claim("worker-retry", timeout=1)
+    assert raw is not None
+    await runner.process_one(raw)
+
+    await clean_db.refresh(job)
+    assert job.status == "queued"
+    assert job.failure_count == 1
+    assert job.next_retry_at is not None and job.next_retry_at > utcnow()
+
+    # The delivery was acked out of the processing list and NOT requeued early.
+    processing = await redis_queue.redis.llen(redis_queue.processing_list("worker-retry"))
+    assert processing == 0
+    assert await redis_queue.depth() == 0
+
+    # Once the backoff elapses, the reconciler publishes the job again (the
+    # runner's reconcile loop performs these exact steps).
+    job.next_retry_at = utcnow() - timedelta(seconds=1)
+    await clean_db.commit()
+    stats = await reconcile_jobs(clean_db)
+    assert str(job.id) in stats["stale_job_ids"]
+    for stale_id in stats["stale_job_ids"]:
+        await redis_queue.remove_from_processing_lists(stale_id)
+        await redis_queue.enqueue(stale_id)
+    assert await redis_queue.depth() == 1

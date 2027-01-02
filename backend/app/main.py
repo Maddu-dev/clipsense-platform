@@ -33,18 +33,33 @@ state = {"draining": False}
 
 DEV_ONLY_ENVIRONMENTS = {"local", "dev", "test", "development"}
 DEFAULT_DEV_TOKEN = "dev-admin-token"
+DEFAULT_DEV_S3_CREDENTIAL = "minioadmin"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    if (
-        settings.environment not in DEV_ONLY_ENVIRONMENTS
-        and settings.admin_api_token == DEFAULT_DEV_TOKEN
-    ):
+def _validate_production_configuration() -> None:
+    if settings.environment in DEV_ONLY_ENVIRONMENTS:
+        return
+    if settings.admin_api_token == DEFAULT_DEV_TOKEN:
         raise RuntimeError(
             "Refusing to start: ADMIN_API_TOKEN is the default development token in a "
             f"non-development environment ({settings.environment!r}). Set a strong token."
         )
+    if settings.storage_backend == "s3" and (
+        not settings.s3_access_key_id
+        or not settings.s3_secret_access_key
+        or settings.s3_access_key_id == DEFAULT_DEV_S3_CREDENTIAL
+        or settings.s3_secret_access_key == DEFAULT_DEV_S3_CREDENTIAL
+    ):
+        raise RuntimeError(
+            "Refusing to start: S3 storage is configured with missing or default "
+            "development credentials in a non-development environment "
+            f"({settings.environment!r}). Set S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY."
+        )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    _validate_production_configuration()
     async with engine.begin() as conn:
         await conn.execute(text("SELECT 1"))
     logger.info("ClipSense API %s started (env=%s)", __version__, settings.environment)

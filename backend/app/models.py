@@ -40,6 +40,9 @@ class MediaAsset(Base):
     thumbnail_uri: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     source_uri: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     license: Mapped[str] = mapped_column(String(255), default="CC0-1.0")
+    # Binds an upload request to its media row so a lost presign/confirm response
+    # can be retried against the same media instead of creating a duplicate.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     app_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -61,6 +64,8 @@ class MediaAsset(Base):
     chapters: Mapped[list["Chapter"]] = relationship(
         back_populates="media", order_by="Chapter.chapter_index"
     )
+
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_media_assets_idempotency_key"),)
 
 
 class ProcessingJob(Base):

@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import ClientDisconnect
 
@@ -54,31 +56,50 @@ async def presign_upload(
             status_code=413,
             detail=f"File exceeds maximum size of {settings.max_upload_bytes // (1024 * 1024)} MiB.",
         )
-    existing = await db.scalar(
+    existing_job = await db.scalar(
         select(ProcessingJob).where(ProcessingJob.idempotency_key == body.idempotency_key)
     )
-    if existing is not None:
+    if existing_job is not None:
         raise HTTPException(status_code=409, detail="Upload already confirmed for this idempotency key.")
 
-    media_id = uuid.uuid4()
-    key = key_for_media(media_id, body.filename)
-    media = MediaAsset(
-        id=media_id,
-        title=body.title,
-        description=body.description,
-        duration_seconds=0.0,
-        status="queued",
-        is_sample=False,
-        media_uri=storage.canonical_uri(key),
-        license="User uploaded",
+    # The idempotency key is bound to the media row at presign time: re-submitting
+    # the same key after a lost response returns the same media with a fresh URL
+    # instead of creating a duplicate upload.
+    media = await db.scalar(
+        select(MediaAsset).where(MediaAsset.idempotency_key == body.idempotency_key)
     )
-    db.add(media)
-    await db.commit()
-    media_id_var.set(str(media_id))
+    if media is None:
+        media_id = uuid.uuid4()
+        key = key_for_media(media_id, body.filename)
+        media = MediaAsset(
+            id=media_id,
+            title=body.title,
+            description=body.description,
+            duration_seconds=0.0,
+            status="queued",
+            is_sample=False,
+            media_uri=storage.canonical_uri(key),
+            license="User uploaded",
+            idempotency_key=body.idempotency_key,
+        )
+        db.add(media)
+        try:
+            await db.commit()
+        except IntegrityError:
+            # Concurrent presign with the same key: reuse the winner's media row.
+            await db.rollback()
+            media = await db.scalar(
+                select(MediaAsset).where(MediaAsset.idempotency_key == body.idempotency_key)
+            )
+            if media is None:  # pragma: no cover - defensive
+                raise HTTPException(status_code=409, detail="Idempotency key conflict.")
 
+    # Reuse the stored object key so retried confirms target the same object.
+    key = StorageService.key_from_uri(media.media_uri)
     upload_url, headers = storage.presign_upload(key, body.content_type)
+    media_id_var.set(str(media.id))
     return PresignResponse(
-        media_id=media_id,
+        media_id=media.id,
         upload_url=upload_url,
         object_key=key,
         headers=headers,
@@ -122,7 +143,7 @@ async def local_upload(
     data = b"".join(chunks)
     if not data:
         raise HTTPException(status_code=400, detail="Empty upload.")
-    storage.save_local_upload(key, data)
+    await asyncio.to_thread(storage.save_local_upload, key, data)
     return {"key": key, "size_bytes": total, "content_type": content_type}
 
 
@@ -147,16 +168,38 @@ async def confirm_upload(
         select(ProcessingJob).where(ProcessingJob.idempotency_key == body.idempotency_key)
     )
     if existing is not None:
+        if existing.media_id != media.id:
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key is bound to a different media item.",
+            )
         return existing
+
+    keyed_media = await db.scalar(
+        select(MediaAsset).where(MediaAsset.idempotency_key == body.idempotency_key)
+    )
+    if keyed_media is not None and keyed_media.id != media.id:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key is bound to a different media item.",
+        )
 
     try:
         key = StorageService.key_from_uri(media.media_uri)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Media has no valid storage URI.") from exc
 
-    head = storage.head_object(key)
+    head = await asyncio.to_thread(storage.head_object, key)
     if head is None:
         raise HTTPException(status_code=400, detail="Media file has not been uploaded yet.")
+    size_bytes = int(head.get("ContentLength") or 0)
+    if size_bytes > settings.max_upload_bytes:
+        # Direct-to-S3 uploads bypass the streaming limit enforced by the local
+        # endpoint, so enforce the same cap here against the stored object.
+        media.status = "failed"
+        await db.commit()
+        await asyncio.to_thread(storage.delete_prefix, f"uploads/{media.id}/")
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size.")
 
     job, created = await get_or_create_job(db, media.id, body.idempotency_key)
     await db.commit()

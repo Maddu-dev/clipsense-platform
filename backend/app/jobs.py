@@ -195,6 +195,9 @@ async def heartbeat(
         .where(
             ProcessingJob.id == job_id,
             ProcessingJob.lease_owner == worker_id,
+            # Strict expiry: a heartbeat must never resurrect an already-expired
+            # lease — only an extension of a still-live lease is allowed.
+            ProcessingJob.lease_expires_at > now,
             ProcessingJob.status.in_(ACTIVE_STATUSES),
         )
         .values(

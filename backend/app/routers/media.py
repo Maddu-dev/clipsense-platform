@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 
@@ -69,8 +70,8 @@ async def delete_media(media_id: uuid.UUID, db: AsyncSession = Depends(get_db)) 
     await db.delete(media)
     await db.commit()
     try:
-        deleted = storage.delete_prefix(f"uploads/{media_id}/") + storage.delete_prefix(
-            f"artifacts/{media_id}/"
+        deleted = await asyncio.to_thread(storage.delete_prefix, f"uploads/{media_id}/") + await asyncio.to_thread(
+            storage.delete_prefix, f"artifacts/{media_id}/"
         )
         logger.info("Deleted %d storage objects for media %s", deleted, media_id)
     except Exception:
